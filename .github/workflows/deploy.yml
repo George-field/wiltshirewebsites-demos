@@ -1,0 +1,65 @@
+name: Deploy
+
+# Each top-level folder is one Next.js site (standalone output), served on the
+# server by the systemd unit demo@<folder>. Only folders changed by the push deploy.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      site:
+        description: Folder to deploy
+        required: true
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      sites: ${{ steps.sites.outputs.sites }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: sites
+        env:
+          INPUT_SITE: ${{ inputs.site }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "$INPUT_SITE" ]; then dirs="$INPUT_SITE"
+          elif git cat-file -e "$BEFORE" 2>/dev/null; then dirs=$(git diff --name-only "$BEFORE" HEAD | cut -d/ -f1 | sort -u)
+          else dirs=$(ls); fi
+          sites=$(for d in $dirs; do [ -f "$d/package.json" ] && echo "$d"; done | jq -Rsc 'split("\n") | map(select(length > 0))')
+          echo "sites=$sites" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: changed
+    if: needs.changed.outputs.sites != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        site: ${{ fromJson(needs.changed.outputs.sites) }}
+    concurrency: deploy-${{ matrix.site }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.site }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: if [ -f yarn.lock ]; then yarn install --frozen-lockfile; else npm ci; fi
+      - run: npm run build
+      - name: Bundle standalone app
+        run: |
+          cp -r public .next/standalone/
+          cp -r .next/static .next/standalone/.next/
+      - name: Upload and restart
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SITE: ${{ matrix.site }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H 91.98.199.211 >> ~/.ssh/known_hosts
+          rsync -az --delete .next/standalone/ "demos@91.98.199.211:/var/www/wiltshirewebsites-demos/$SITE/app/"
+          ssh demos@91.98.199.211 "sudo /usr/bin/systemctl restart demo@$SITE"
